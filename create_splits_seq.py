@@ -1,100 +1,246 @@
-import pdb
+"""
+Stratified K-Fold Cross-Validation Split Generator
+
+Creates proper stratified k-fold splits where:
+- Each case appears in exactly 1 test set and 1 validation set across all folds
+- Train:Val:Test ratio is 3:1:1 (with k=5)
+- Disease classes are evenly distributed across groups
+
+Usage:
+    python create_splits_seq.py \
+        --csv_path dataset_csv/KVGH_cytology_merge_aml.csv \
+        --output_dir splits/KVGH_Multilevel_Classification_100 \
+        --k 5 --seed 1
+"""
+
 import os
-import pandas as pd
-from dataset_modules.dataset_generic import Generic_WSI_Classification_Dataset, Generic_MIL_Dataset, save_splits
 import argparse
 import numpy as np
-import time
-
-parser = argparse.ArgumentParser(description='Creating splits for whole slide classification')
-parser.add_argument('--label_frac', type=float, default= 1.0,
-                    help='fraction of labels (default: 1)')
-parser.add_argument('--seed', type=int, default=1,
-                    help='random seed (default: 1)')
-parser.add_argument('--k', type=int, default=5,
-                    help='number of splits (default: 5)')
-parser.add_argument('--task', type=str, choices=['task_1_tumor_vs_normal', 'task_2_tumor_subtyping', 'KVGH_Multilevel_Classification'])
-parser.add_argument('--val_frac', type=float, default= 0.2,
-                    help='fraction of labels for validation (default: 0.2)')
-parser.add_argument('--test_frac', type=float, default= 0.2,
-                    help='fraction of labels for test (default: 0.2)')
-
-args = parser.parse_args()
-
-# Load the original CSV file
-input_file = "/media/chia/_note/16tb1/KVGH_all/KVGH_all.csv"
-output_file = "/media/chia/_note/16tb2/Multilevel_Hema_Cancer_Classification/Multilevel_Hema_Classifier/CLAM/dataset_csv/KVGH_cytology_merge_aml.csv"
-df = pd.read_csv(input_file)
-
-# Create a new DataFrame with renamed and new columns
-df_transformed = pd.DataFrame({
-    "slide_id": df["New_Image_ID"],
-    "label": df["StudyGroup"]
-})
-# Replace "APL" with "AML" in the 'label' column
-df_transformed["label"] = df_transformed["label"].replace("APL", "AML")
-# Add dummy 'case_id' column identical to 'slide_id'
-df_transformed["case_id"] = df_transformed["slide_id"]
-df_transformed.to_csv(output_file, index=False)
-print(f'Transformed file saved as {output_file}')
+import pandas as pd
 
 
-if args.task == 'task_1_tumor_vs_normal':
-    args.n_classes=2
-    dataset = Generic_WSI_Classification_Dataset(csv_path = 'dataset_csv/tumor_vs_normal_dummy_clean.csv',
-                            shuffle = False, 
-                            seed = args.seed, 
-                            print_info = True,
-                            label_dict = {'normal_tissue':0, 'tumor_tissue':1},
-                            patient_strat=True,
-                            ignore=[])
+def stratified_group_assignment(df, k, seed):
+    """
+    Divide all cases into k groups, stratified by disease class.
 
-elif args.task == 'task_2_tumor_subtyping':
-    args.n_classes=3
-    dataset = Generic_WSI_Classification_Dataset(csv_path = 'dataset_csv/tumor_subtyping_dummy_clean.csv',
-                            shuffle = False, 
-                            seed = args.seed, 
-                            print_info = True,
-                            label_dict = {'subtype_1':0, 'subtype_2':1, 'subtype_3':2},
-                            patient_strat= True,
-                            patient_voting='maj',
-                            ignore=[])
+    For each class, shuffles slide IDs and assigns them round-robin to k groups.
+    This ensures each group has approximately the same number of slides per class.
 
-elif args.task == 'KVGH_Multilevel_Classification':
-    args.n_classes=3
-    dataset = Generic_WSI_Classification_Dataset(csv_path = output_file,
-                            shuffle = True, 
-                            seed = None, 
-                            print_info = True,
-                            label_dict = {'AML': 0, 'ALL': 1, 'MM': 2},
-                            patient_strat= True,
-                            patient_voting='maj',
-                            ignore=[])
+    Args:
+        df: DataFrame with 'slide_id' and 'label' columns
+        k: number of groups (folds)
+        seed: random seed for reproducibility
 
-else:
-    raise NotImplementedError
+    Returns:
+        groups: list of k lists, each containing slide_ids for that group
+    """
+    rng = np.random.default_rng(seed)
+    groups = [[] for _ in range(k)]
 
-num_slides_cls = np.array([len(cls_ids) for cls_ids in dataset.patient_cls_ids])
-val_num = np.round(num_slides_cls * args.val_frac).astype(int)
-test_num = np.round(num_slides_cls * args.test_frac).astype(int)
+    classes = sorted(df['label'].unique())
+    print(f"\nDetected {len(classes)} classes: {classes}")
+
+    for cls in classes:
+        cls_ids = df[df['label'] == cls]['slide_id'].values.tolist()
+        rng.shuffle(cls_ids)
+        for idx, sid in enumerate(cls_ids):
+            groups[idx % k].append(sid)
+
+    # Print group summary
+    for g_idx, group in enumerate(groups):
+        group_labels = df[df['slide_id'].isin(group)]['label'].value_counts().to_dict()
+        print(f"  Group {g_idx}: {len(group)} slides — {group_labels}")
+
+    return groups
+
+
+def create_fold_splits(groups, k):
+    """
+    Create k folds from the groups using rotation.
+
+    For fold i:
+        - Test = group[i]
+        - Val  = group[(i+1) % k]
+        - Train = remaining groups
+
+    Args:
+        groups: list of k lists of slide_ids
+        k: number of folds
+
+    Returns:
+        folds: list of k dicts, each with 'train', 'val', 'test' keys
+    """
+    folds = []
+    for i in range(k):
+        test_ids = groups[i]
+        val_ids = groups[(i + 1) % k]
+        train_ids = []
+        for j in range(k):
+            if j != i and j != (i + 1) % k:
+                train_ids.extend(groups[j])
+
+        folds.append({
+            'train': sorted(train_ids),
+            'val': sorted(val_ids),
+            'test': sorted(test_ids),
+        })
+    return folds
+
+
+def save_splits_csv(fold, fold_idx, output_dir):
+    """
+    Save splits_{i}.csv in columnar format: columns = [train, val, test],
+    rows filled with slide_ids, shorter columns padded with NaN.
+    """
+    train = fold['train']
+    val = fold['val']
+    test = fold['test']
+
+    max_len = max(len(train), len(val), len(test))
+
+    # Pad shorter lists with None
+    def pad(lst, length):
+        return lst + [None] * (length - len(lst))
+
+    df = pd.DataFrame({
+        'train': pad(train, max_len),
+        'val': pad(val, max_len),
+        'test': pad(test, max_len),
+    })
+
+    path = os.path.join(output_dir, f'splits_{fold_idx}.csv')
+    df.to_csv(path)
+    print(f"  Saved {path}")
+
+
+def save_splits_bool_csv(fold, fold_idx, output_dir):
+    """
+    Save splits_{i}_bool.csv: index = slide_id, columns = [train, val, test],
+    values = True/False.
+    """
+    rows = []
+    for split_name in ['train', 'val', 'test']:
+        for sid in fold[split_name]:
+            rows.append({
+                'slide_id': sid,
+                'train': split_name == 'train',
+                'val': split_name == 'val',
+                'test': split_name == 'test',
+            })
+
+    df = pd.DataFrame(rows).set_index('slide_id')
+    path = os.path.join(output_dir, f'splits_{fold_idx}_bool.csv')
+    df.to_csv(path)
+    print(f"  Saved {path}")
+
+
+def save_splits_descriptor_csv(fold, fold_idx, output_dir, full_df):
+    """
+    Save splits_{i}_descriptor.csv: index = class labels,
+    columns = [train, val, test], values = counts per class per split.
+    """
+    classes = sorted(full_df['label'].unique())
+    descriptor = {}
+
+    for split_name in ['train', 'val', 'test']:
+        split_ids = fold[split_name]
+        split_df = full_df[full_df['slide_id'].isin(split_ids)]
+        counts = split_df['label'].value_counts()
+        descriptor[split_name] = {cls: counts.get(cls, 0) for cls in classes}
+
+    desc_df = pd.DataFrame(descriptor, index=classes)
+    desc_df.index.name = ''
+    path = os.path.join(output_dir, f'splits_{fold_idx}_descriptor.csv')
+    desc_df.to_csv(path)
+    print(f"  Saved {path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Stratified K-Fold Cross-Validation Split Generator'
+    )
+    parser.add_argument('--csv_path', type=str, required=True,
+                        help='Path to CSV with slide_id and label columns '
+                             '(also accepts New_Image_ID/StudyGroup format)')
+    parser.add_argument('--output_dir', type=str, required=True,
+                        help='Directory to save split CSV files')
+    parser.add_argument('--k', type=int, default=5,
+                        help='Number of folds (default: 5)')
+    parser.add_argument('--seed', type=int, default=1,
+                        help='Random seed (default: 1)')
+
+    args = parser.parse_args()
+
+    # Load CSV
+    df = pd.read_csv(args.csv_path, encoding='utf-8-sig')
+
+    # Handle alternative column names (e.g. from KVGH_all.csv)
+    if 'New_Image_ID' in df.columns and 'StudyGroup' in df.columns:
+        df = df.rename(columns={'New_Image_ID': 'slide_id', 'StudyGroup': 'label'})
+    elif 'slide_id' not in df.columns or 'label' not in df.columns:
+        raise ValueError(
+            f"CSV must have 'slide_id'+'label' or 'New_Image_ID'+'StudyGroup' columns. "
+            f"Found: {list(df.columns)}"
+        )
+
+    # Keep only the columns we need
+    df = df[['slide_id', 'label']].dropna().reset_index(drop=True)
+
+    print(f"Loaded {len(df)} slides from {args.csv_path}")
+    print(f"Class distribution:\n{df['label'].value_counts().to_string()}")
+
+    # Create output directory
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    # Step 1: Stratified grouping
+    print(f"\nCreating {args.k} stratified groups (seed={args.seed})...")
+    groups = stratified_group_assignment(df, args.k, args.seed)
+
+    # Step 2: Create fold splits via rotation
+    print(f"\nGenerating {args.k} folds (train:val:test = {args.k-2}:1:1)...")
+    folds = create_fold_splits(groups, args.k)
+
+    # Step 3: Save output files
+    for i, fold in enumerate(folds):
+        print(f"\nFold {i}: train={len(fold['train'])}, "
+              f"val={len(fold['val'])}, test={len(fold['test'])}")
+        save_splits_csv(fold, i, args.output_dir)
+        save_splits_bool_csv(fold, i, args.output_dir)
+        save_splits_descriptor_csv(fold, i, args.output_dir, df)
+
+    # Verification summary
+    print("\n" + "=" * 50)
+    print("VERIFICATION SUMMARY")
+    print("=" * 50)
+    all_slides = set(df['slide_id'])
+    test_union = set()
+    val_union = set()
+    for i, fold in enumerate(folds):
+        train_set = set(fold['train'])
+        val_set = set(fold['val'])
+        test_set = set(fold['test'])
+
+        # No overlap within fold
+        assert train_set & val_set == set(), f"Fold {i}: train/val overlap!"
+        assert train_set & test_set == set(), f"Fold {i}: train/test overlap!"
+        assert val_set & test_set == set(), f"Fold {i}: val/test overlap!"
+
+        # All slides accounted for
+        assert train_set | val_set | test_set == all_slides, \
+            f"Fold {i}: not all slides covered!"
+
+        test_union |= test_set
+        val_union |= val_set
+
+    assert test_union == all_slides, "Not all slides appear in a test set!"
+    assert val_union == all_slides, "Not all slides appear in a validation set!"
+
+    print("✓ Every slide appears in exactly 1 test set across folds")
+    print("✓ Every slide appears in exactly 1 validation set across folds")
+    print("✓ No overlap between train/val/test within any fold")
+    print("✓ All slides accounted for in every fold")
+    print(f"\nSplits saved to: {args.output_dir}")
+
 
 if __name__ == '__main__':
-    if args.label_frac > 0:
-        label_fracs = [args.label_frac]
-    else:
-        label_fracs = [0.1, 0.25, 0.5, 0.75, 1.0]
-    
-    for lf in label_fracs:
-        split_dir = '/media/chia/_note/16tb2/Multilevel_Hema_Cancer_Classification/Multilevel_Hema_Classifier/CLAM/splits/'+ str(args.task) + '_{}'.format(int(lf * 100))
-        os.makedirs(split_dir, exist_ok=True)
-        dataset.create_splits(k = args.k, val_num = val_num, test_num = test_num, label_frac=lf)
-        for i in range(args.k):
-            dataset.set_splits()
-            descriptor_df = dataset.test_split_gen(return_descriptor=True)
-            splits = dataset.return_splits(from_id=True)
-            save_splits(splits, ['train', 'val', 'test'], os.path.join(split_dir, 'splits_{}.csv'.format(i)))
-            save_splits(splits, ['train', 'val', 'test'], os.path.join(split_dir, 'splits_{}_bool.csv'.format(i)), boolean_style=True)
-            descriptor_df.to_csv(os.path.join(split_dir, 'splits_{}_descriptor.csv'.format(i)))
-
-
-
+    main()

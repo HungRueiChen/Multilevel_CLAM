@@ -104,25 +104,34 @@ class CLAM_SB(nn.Module):
 
 
 class CLAM_MultiLevel(nn.Module):
-    def __init__(self, embed_dim=1024, n_classes=3, dropout=0.25, gate = True, size_arg = "small"):
+    def __init__(self, embed_dim=1024, n_classes=3, dropout=0.25, gate = True, size_arg = "small", deeper_head=False):
         """
         Args:
             embed_dim: The dimension of each CLAM_SB output.
             n_classes: Number of output classes.
             dropout: Dropout probability for final classifier.
+            deeper_head: If True, use a two-layer FC head (1536→256→n_classes) instead of linear.
         """
         super().__init__()
-        
+
         self.clam1 = CLAM_SB(n_classes = n_classes, embed_dim = embed_dim, dropout = dropout, gate = gate, size_arg = size_arg)
         self.clam2 = CLAM_SB(n_classes = n_classes, embed_dim = embed_dim, dropout = dropout, gate = gate, size_arg = size_arg)
         self.clam3 = CLAM_SB(n_classes = n_classes, embed_dim = embed_dim, dropout = dropout, gate = gate, size_arg = size_arg)
-        
+
         self.concat_dim = 3 * 512  # Since we concatenate three vectors
-        
+
         # Fully connected classifier after concatenation
-        self.fc = nn.Sequential(
-            nn.Linear(self.concat_dim, n_classes)
-        )
+        if deeper_head:
+            self.fc = nn.Sequential(
+                nn.Linear(self.concat_dim, 256),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(256, n_classes)
+            )
+        else:
+            self.fc = nn.Sequential(
+                nn.Linear(self.concat_dim, n_classes)
+            )
     
     def forward(self, h1, h2, h3, attention_only=False):
         """

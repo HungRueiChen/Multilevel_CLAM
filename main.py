@@ -89,7 +89,7 @@ parser.add_argument('--split_dir', type=str, default=None,
 parser.add_argument('--log_data', action='store_true', default=False, help='log data using tensorboard')
 parser.add_argument('--testing', action='store_true', default=False, help='debugging tool')
 parser.add_argument('--early_stopping', action='store_true', default=False, help='enable early stopping')
-parser.add_argument('--opt', type=str, choices = ['adam', 'sgd'], default='adam')
+parser.add_argument('--opt', type=str, choices = ['adam', 'adamw', 'sgd'], default='adam')
 parser.add_argument('--drop_out', type=float, default=0.25, help='dropout')
 parser.add_argument('--bag_loss', type=str, choices=['svm', 'ce'], default='ce',
                      help='slide-level classification loss function (default: ce)')
@@ -98,7 +98,7 @@ parser.add_argument('--model_type', type=str, choices=['clam_sb', 'clam_mb', 'mi
 parser.add_argument('--exp_code', type=str, help='experiment code for saving results')
 parser.add_argument('--weighted_sample', action='store_true', default=False, help='enable weighted sampling')
 parser.add_argument('--model_size', type=str, choices=['small', 'big'], default='small', help='size of model, does not affect mil')
-parser.add_argument('--task', type=str, choices=['task_1_tumor_vs_normal', 'task_2_tumor_subtyping', 'KVGH_Multilevel'])
+parser.add_argument('--task', type=str, choices=['task_1_tumor_vs_normal', 'task_2_tumor_subtyping', 'KVGH_Multilevel', 'TVGH_Multilevel'])
 ### CLAM specific options
 parser.add_argument('--no_inst_cluster', action='store_true', default=False,
                      help='disable instance-level clustering')
@@ -111,6 +111,12 @@ parser.add_argument('--bag_weight', type=float, default=0.7,
 parser.add_argument('--B', type=int, default=8, help='numbr of positive/negative patches to sample for clam')
 parser.add_argument('--levels', type=int, nargs = '+', default = [0, 1, 2],
 				    help='specify three patch levels for multilevel classifier')
+parser.add_argument('--label_smoothing', type=float, default=0.0,
+                    help='label smoothing for cross-entropy loss (default: 0.0)')
+parser.add_argument('--lr_scheduler', type=str, choices=['none', 'cosine'], default='none',
+                    help='learning rate scheduler (default: none)')
+parser.add_argument('--deeper_head', action='store_true', default=False,
+                    help='use deeper FC classifier head (1536→256→n_classes) instead of linear')
 args = parser.parse_args()
 device=torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -145,7 +151,10 @@ settings = {'num_splits': args.k,
             'model_size': args.model_size,
             "use_drop_out": args.drop_out,
             'weighted_sample': args.weighted_sample,
-            'opt': args.opt}
+            'opt': args.opt,
+            'label_smoothing': args.label_smoothing,
+            'lr_scheduler': args.lr_scheduler,
+            'deeper_head': args.deeper_head}
 
 if args.model_type in ['clam_sb', 'clam_mb']:
    settings.update({'bag_weight': args.bag_weight,
@@ -188,6 +197,19 @@ elif args.task == 'KVGH_Multilevel':
                             seed = args.seed, 
                             print_info = True,
                             label_dict = {'AML':0, 'ALL':1, 'MM':2},
+                            levels = args.levels,
+                            patient_strat= True,
+                            ignore=[])
+
+elif args.task == 'TVGH_Multilevel':
+    assert len(args.levels) == 3 and args.model_type == 'multi'
+    args.n_classes=5
+    dataset = Generic_MIL_Dataset(csv_path = os.path.join(os.path.dirname(__file__), 'dataset_csv/TVGH_cytology.csv'),
+                            data_dir= os.path.join(args.data_root_dir, 'TVGH_feat'),
+                            shuffle = True, 
+                            seed = args.seed, 
+                            print_info = True,
+                            label_dict = {'ALL':0, 'AML_APL':1, 'CML':2, 'Lymphoma_CLL':3, 'MM':4},
                             levels = args.levels,
                             patient_strat= True,
                             ignore=[])

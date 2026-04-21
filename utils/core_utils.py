@@ -121,7 +121,8 @@ def train(datasets, cur, args):
         if device.type == 'cuda':
             loss_fn = loss_fn.cuda()
     else:
-        loss_fn = nn.CrossEntropyLoss()
+        label_smoothing = getattr(args, 'label_smoothing', 0.0)
+        loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
     print('Done!')
     
     print('\nInit Model...', end=' ')
@@ -155,6 +156,8 @@ def train(datasets, cur, args):
             raise NotImplementedError
     
     elif args.model_type == 'multi':
+        if hasattr(args, 'deeper_head'):
+            model_dict.update({'deeper_head': args.deeper_head})
         print(model_dict)
         model = CLAM_MultiLevel(**model_dict)
     else: # args.model_type == 'mil'
@@ -169,6 +172,14 @@ def train(datasets, cur, args):
 
     print('\nInit optimizer ...', end=' ')
     optimizer = get_optim(model, args)
+    print('Done!')
+
+    print('\nInit scheduler ...', end=' ')
+    lr_scheduler = getattr(args, 'lr_scheduler', 'none')
+    if lr_scheduler == 'cosine':
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.max_epochs, eta_min=1e-6)
+    else:
+        scheduler = None
     print('Done!')
     
     print('\nInit Loaders...', end=' ')
@@ -189,14 +200,17 @@ def train(datasets, cur, args):
     for epoch in range(args.max_epochs):
         if args.model_type in ['clam_sb', 'clam_mb'] and not args.no_inst_cluster:
             train_loop_clam(epoch, model, train_loader, optimizer, args.n_classes, args.bag_weight, writer, loss_fn)
-            stop = validate_clam(cur, epoch, model, val_loader, args.n_classes, 
+            stop = validate_clam(cur, epoch, model, val_loader, args.n_classes,
                 early_stopping, writer, loss_fn, args.results_dir)
-        
+
         else:
             train_loop(epoch, model, train_loader, optimizer, args.n_classes, writer, loss_fn)
-            stop = validate(cur, epoch, model, val_loader, args.n_classes, 
+            stop = validate(cur, epoch, model, val_loader, args.n_classes,
                 early_stopping, writer, loss_fn, args.results_dir)
-        
+
+        if scheduler is not None:
+            scheduler.step()
+
         if stop:
             break
 
@@ -339,7 +353,7 @@ def train_loop(epoch, model, loader, optimizer, n_classes, writer = None, loss_f
         writer.add_scalar('train/error', train_error, epoch)
 
    
-def validate(cur, epoch, model, loader, n_classes, early_stopping = None, writer = None, loss_fn = None, results_dir=None):
+def validate(cur, epoch, model, loader, n_classes, early_stopping = None, writer = None, loss_fn = None, results_dir=None, es_metric='auc'):
     model.eval()
     acc_logger = Accuracy_Logger(n_classes=n_classes)
     # loader.dataset.update_mode(True)
@@ -388,8 +402,10 @@ def validate(cur, epoch, model, loader, n_classes, early_stopping = None, writer
 
     if early_stopping:
         assert results_dir
-        early_stopping(epoch, val_loss, model, ckpt_name = os.path.join(results_dir, "s_{}_checkpoint.pt".format(cur)))
-        
+        # Track -auc (maximize AUC) or val_loss depending on es_metric
+        es_value = -auc if es_metric == 'auc' else val_loss
+        early_stopping(epoch, es_value, model, ckpt_name = os.path.join(results_dir, "s_{}_checkpoint.pt".format(cur)))
+
         if early_stopping.early_stop:
             print("Early stopping")
             return True
